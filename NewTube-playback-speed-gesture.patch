@@ -1,0 +1,268 @@
+diff --git a/.github/workflows/build-mobile-debug.yml b/.github/workflows/build-mobile-debug.yml
+new file mode 100644
+index 0000000..73d9779
+--- /dev/null
++++ b/.github/workflows/build-mobile-debug.yml
+@@ -0,0 +1,47 @@
++name: Build NewTube Mobile Debug APK
++
++on:
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  build:
++    runs-on: ubuntu-latest
++    timeout-minutes: 60
++    env:
++      NDK_VERSION: 21.0.6113669
++    steps:
++      - name: Check out source and submodules
++        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          submodules: recursive
++          persist-credentials: false
++
++      - name: Set up JDK 21
++        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
++        with:
++          distribution: temurin
++          java-version: "21"
++          cache: gradle
++
++      - name: Install Android SDK platform and NDK
++        run: |
++          set -euo pipefail
++          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
++            "platforms;android-37" "ndk;$NDK_VERSION" > /dev/null
++
++      - name: Build mobile debug APKs
++        run: |
++          set -euo pipefail
++          chmod +x ./gradlew
++          ./gradlew --no-daemon --stacktrace :smarttubetv:assembleStmobileDebug
++
++      - name: Upload APK artifacts
++        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
++        with:
++          name: NewTube-mobile-debug-${{ github.sha }}
++          path: smarttubetv/build/outputs/renamed_apks/stmobileDebug/NewTube_*.apk
++          if-no-files-found: error
++          retention-days: 14
+diff --git a/doubletapplayerview-media3/src/main/java/com/github/vkay94/dtpv3/DoubleTapPlayerViewImpl.kt b/doubletapplayerview-media3/src/main/java/com/github/vkay94/dtpv3/DoubleTapPlayerViewImpl.kt
+index 75fa8c9..fb52b17 100644
+--- a/doubletapplayerview-media3/src/main/java/com/github/vkay94/dtpv3/DoubleTapPlayerViewImpl.kt
++++ b/doubletapplayerview-media3/src/main/java/com/github/vkay94/dtpv3/DoubleTapPlayerViewImpl.kt
+@@ -56,6 +56,10 @@ open class DoubleTapPlayerViewImpl @JvmOverloads constructor(
+      */
+     interface HoldListener {
+         fun onHoldStart(x: Float, y: Float): Boolean
++
++        /** Movement from the position where the long press began, while the hold is active. */
++        fun onHoldMove(deltaX: Float, deltaY: Float) {}
++
+         fun onHoldEnd()
+     }
+ 
+@@ -65,6 +69,8 @@ open class DoubleTapPlayerViewImpl @JvmOverloads constructor(
+ 
+     /** The finger that holds: its lift ends the hold even while another finger stays down. */
+     private var holdPointerId = MotionEvent.INVALID_POINTER_ID
++    private var holdStartX = 0f
++    private var holdStartY = 0f
+ 
+     private val contentFrame: AspectRatioFrameLayout = AspectRatioFrameLayout(context)
+     private val subtitleView: SubtitleView = SubtitleView(context)
+@@ -174,6 +180,8 @@ open class DoubleTapPlayerViewImpl @JvmOverloads constructor(
+         if (listener.onHoldStart(e.x, e.y)) {
+             isHolding = true
+             holdPointerId = e.getPointerId(0)
++            holdStartX = e.x
++            holdStartY = e.y
+             // The hold owns this finger now: no swipe-to-minimize, no pinch taking it over.
+             parent?.requestDisallowInterceptTouchEvent(true)
+         }
+@@ -189,6 +197,14 @@ open class DoubleTapPlayerViewImpl @JvmOverloads constructor(
+ 
+     @SuppressLint("ClickableViewAccessibility")
+     override fun onTouchEvent(ev: MotionEvent): Boolean {
++        if (isHolding && ev.actionMasked == MotionEvent.ACTION_MOVE) {
++            val index = ev.findPointerIndex(holdPointerId)
++            if (index >= 0) {
++                holdListener?.onHoldMove(ev.getX(index) - holdStartX, ev.getY(index) - holdStartY)
++            }
++            gestureDetector.onTouchEvent(ev)
++            return true
++        }
+         if (isHolding && (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL
+                     || (ev.actionMasked == MotionEvent.ACTION_POINTER_UP
+                         && ev.getPointerId(ev.actionIndex) == holdPointerId))) {
+diff --git a/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/MobilePlaybackActivity.java b/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/MobilePlaybackActivity.java
+index 4bf759d..6ad02e1 100644
+--- a/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/MobilePlaybackActivity.java
++++ b/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/MobilePlaybackActivity.java
+@@ -852,6 +852,11 @@ public class MobilePlaybackActivity extends MobileActivity
+                 return beginHoldSpeed();
+             }
+ 
++            @Override
++            public void onHoldMove(float dx, float dy) {
++                updateHoldSpeedFromDrag(dy);
++            }
++
+             @Override
+             public void onHoldEnd() {
+                 endHoldSpeed();
+@@ -7045,34 +7050,74 @@ public class MobilePlaybackActivity extends MobileActivity
+         fadePill(mTopPill, text != null);
+     }
+ 
+-    /** Press-and-hold speed: YouTube's. */
++    /** Press-and-hold speed starts at 2x; vertical movement adjusts it temporarily. */
+     private static final float HOLD_SPEED = 2f;
++    private static final float HOLD_SPEED_MIN = 0.25f;
++    private static final float HOLD_SPEED_MAX = 3f;
++    private static final float HOLD_SPEED_STEP = 0.25f;
++    /** One 0.25x speed step per 48 dp of vertical finger travel. */
++    private static final float HOLD_SPEED_DRAG_DP = 48f;
++    private float mHoldSpeedCurrent = HOLD_SPEED;
+ 
+     /**
+-     * A still finger on the video passed the long-press timeout: play at 2x until it lifts. Only
+-     * over local, non-live playback that is playing and slower than that; the controls step aside
+-     * like YouTube's and a pill says what is happening.
++     * A still finger on the video passed the long-press timeout: play at 2x until it lifts. While
++     * held, an upward drag raises speed and a downward drag lowers it. The controller keeps the
++     * selected speed and pitch as the base, so releasing always restores the user's prior choice.
+      */
+     private boolean beginHoldSpeed() {
+         Video video = getVideo();
+-        if (mExoPlayerController == null || mPlayer == null || mIsEnded || mIsInPip || mScrubbing
++        if (!PlayerGesturePrefs.isHoldSpeedGestureOn(this)
++                || mExoPlayerController == null || mPlayer == null || mIsEnded || mIsInPip || mScrubbing
+                 || (mCastSessionManager != null && mCastSessionManager.isConnected())
+                 || (video != null && video.isLive)
+                 || !mExoPlayerController.getPlayWhenReady()
+                 || mExoPlayerController.getSpeed() >= HOLD_SPEED) {
+             return false;
+         }
+-        mExoPlayerController.beginHoldSpeed(HOLD_SPEED);
++        mHoldSpeedCurrent = HOLD_SPEED;
++        mExoPlayerController.beginHoldSpeed(mHoldSpeedCurrent);
+         Haptics.longPress(mPlayerView);
+         hideControls();
+-        showTopPill(getString(R.string.mobile_player_hold_speed), R.drawable.ic_player_hold_speed);
++        showHoldSpeedPill();
+         return true;
+     }
+ 
++    /** Map vertical drag distance to 0.25x steps; upward is faster, downward is slower. */
++    private void updateHoldSpeedFromDrag(float deltaY) {
++        if (mExoPlayerController == null || !mExoPlayerController.isHoldSpeedOn()) {
++            return;
++        }
++        float stepPx = Math.max(1f, dp(Math.round(HOLD_SPEED_DRAG_DP)));
++        int steps = deltaY < 0f
++                ? (int) Math.floor(-deltaY / stepPx)
++                : -(int) Math.floor(deltaY / stepPx);
++        float speed = Math.max(HOLD_SPEED_MIN,
++                Math.min(HOLD_SPEED_MAX, HOLD_SPEED + steps * HOLD_SPEED_STEP));
++        if (Math.abs(speed - mHoldSpeedCurrent) < 0.001f) {
++            return;
++        }
++        mHoldSpeedCurrent = speed;
++        mExoPlayerController.beginHoldSpeed(mHoldSpeedCurrent);
++        Haptics.tick(mPlayerView);
++        showHoldSpeedPill();
++    }
++
++    private void showHoldSpeedPill() {
++        String label = String.format(Locale.US, "%.2f", mHoldSpeedCurrent);
++        while (label.indexOf('.') >= 0 && label.endsWith("0")) {
++            label = label.substring(0, label.length() - 1);
++        }
++        if (label.endsWith(".")) {
++            label = label.substring(0, label.length() - 1);
++        }
++        showTopPill(label + "x", R.drawable.ic_player_hold_speed);
++    }
++
+     private void endHoldSpeed() {
+         if (mExoPlayerController != null) {
+             mExoPlayerController.endHoldSpeed();
+         }
++        mHoldSpeedCurrent = HOLD_SPEED;
+         showTopPill(null);
+     }
+ 
+diff --git a/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/PlayerGesturePrefs.java b/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/PlayerGesturePrefs.java
+index d57f704..060c31d 100644
+--- a/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/PlayerGesturePrefs.java
++++ b/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/playback/PlayerGesturePrefs.java
+@@ -4,10 +4,10 @@ import android.content.Context;
+ import android.content.SharedPreferences;
+ 
+ /**
+- * NEWTUBE(gestures): the switches for the player's optional swipes (issue #12), both on by default:
+- * up and down on the sides of the fullscreen video set the brightness (left) and the volume
+- * (right), and sideways anywhere on the video seeks. The fullscreen swipes (up into it, down out
+- * of it) and swipe down to minimize are YouTube's own and always on.
++ * NEWTUBE(gestures): the switches for the player's optional gestures, on by default: up and down
++ * on the sides of the fullscreen video set brightness (left) and volume (right), sideways anywhere
++ * on the video seeks, and a press-and-hold enables temporary speed control. The fullscreen swipes
++ * (up into it, down out of it) and swipe down to minimize are always on.
+  *
+  * <p>A private preferences file, like the mobile flavor's other one-off stores (CastPrefs,
+  * ThemeMode). The player reads the switches when a swipe starts, so a change applies to the next
+@@ -18,6 +18,7 @@ public final class PlayerGesturePrefs {
+     private static final String PREFS_NAME = "newtube_gestures";
+     private static final String KEY_LEVEL_SWIPES = "level_swipes";
+     private static final String KEY_SEEK_SWIPE = "seek_swipe";
++    private static final String KEY_HOLD_SPEED = "hold_speed";
+ 
+     private PlayerGesturePrefs() {
+     }
+@@ -43,4 +44,13 @@ public final class PlayerGesturePrefs {
+     public static void setSeekSwipeOn(Context context, boolean on) {
+         prefs(context).edit().putBoolean(KEY_SEEK_SWIPE, on).apply();
+     }
++
++    /** Press and hold for 2x, then move vertically to adjust the temporary speed. */
++    public static boolean isHoldSpeedGestureOn(Context context) {
++        return prefs(context).getBoolean(KEY_HOLD_SPEED, true);
++    }
++
++    public static void setHoldSpeedGestureOn(Context context, boolean on) {
++        prefs(context).edit().putBoolean(KEY_HOLD_SPEED, on).apply();
++    }
+ }
+diff --git a/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/settings/PlayerPages.java b/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/settings/PlayerPages.java
+index 2953ca9..0564cc3 100644
+--- a/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/settings/PlayerPages.java
++++ b/smarttubetv/src/stmobile/java/com/newtube/mobile/ui/settings/PlayerPages.java
+@@ -158,6 +158,10 @@ final class PlayerPages {
+                 context.getString(R.string.mobile_settings_gesture_seek_summary),
+                 () -> PlayerGesturePrefs.isSeekSwipeOn(context),
+                 on -> PlayerGesturePrefs.setSeekSwipeOn(context, on)));
++        rows.add(SettingsRow.toggle(context.getString(R.string.mobile_settings_gesture_hold_speed),
++                context.getString(R.string.mobile_settings_gesture_hold_speed_summary),
++                () -> PlayerGesturePrefs.isHoldSpeedGestureOn(context),
++                on -> PlayerGesturePrefs.setHoldSpeedGestureOn(context, on)));
+ 
+         rows.add(SettingsRow.header(context.getString(R.string.mobile_settings_watch_page)));
+         rows.add(SettingsRow.toggle(context.getString(R.string.mobile_settings_hide_related),
+diff --git a/smarttubetv/src/stmobile/res/values/strings_mobile.xml b/smarttubetv/src/stmobile/res/values/strings_mobile.xml
+index 9909bc3..dc705df 100644
+--- a/smarttubetv/src/stmobile/res/values/strings_mobile.xml
++++ b/smarttubetv/src/stmobile/res/values/strings_mobile.xml
+@@ -265,6 +265,8 @@
+     <string name="mobile_settings_gesture_levels_summary">Up and down on the left or right of the fullscreen video</string>
+     <string name="mobile_settings_gesture_seek">Swipe to seek</string>
+     <string name="mobile_settings_gesture_seek_summary">Sideways on the video</string>
++    <string name="mobile_settings_gesture_hold_speed">Hold and swipe to control speed</string>
++    <string name="mobile_settings_gesture_hold_speed_summary">Hold the video for 2×, then swipe up or down to adjust playback speed</string>
+     <!-- Default-locale twins of the values-es overrides below (lint ExtraTranslation). -->
+     <string name="subscribed_to_channel">Subscribed</string>
+     <string name="unsubscribed_from_channel">Unsubscribed</string>
